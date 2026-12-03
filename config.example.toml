@@ -18,6 +18,7 @@ window_s = 180.0   # 최근 이 시간만 판정 (길수록 느려짐)
 [judge]
 interval_s = 0.5     # 판정 간격
 final_delay_s = 3.0  # 사람이 사라지고 이만큼 지나면 최종 판정
+decide_s = 60.0      # 첫 이상 후보부터 이만큼 모아 확률이 가장 높은 상황 하나로 촬영 이벤트(알림). 사람마다 한 번
 
 [camera]
 backend = "auto"     # auto | helper(picamera2) | rpicam(rpicam-still) | fake | none

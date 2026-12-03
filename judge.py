@@ -2,12 +2,16 @@
 
 0.5초마다 수신기의 최근 행으로 situation_core.analyze 를 돌리고, 사람(이어 붙인 트랙)마다
   - 진행 중 판정과 위치  → 실시간 프레임
-  - 새 카메라 촬영       → on_camera(사람, 촬영)
+  - 첫 촬영 후보          → on_capture(사람, 촬영)   사진만 바로 찍음 (사람이 있을 때)
+  - 첫 후보부터 DECIDE_S 지남 또는 사라짐 → on_camera(사람, 촬영)   모은 후보 중 확률이 가장 높은 것 하나
   - 사라지고 FINAL_DELAY_S 지남 → on_final(사람)   (나중에 같은 사람으로 다시 이어지면 다시 호출 = 갱신)
 을 만든다.
 
-사람 키: 그 사람에게 이어 붙은 등장 번호(uid) 중 가장 작은 것. 수신기가 레이더 ID를 등장마다 새 번호로 바꿔 주므로
-몇 분 동안 바뀌지 않는다.
+촬영(=알림) 이벤트는 사람마다 하나다. situation_core 는 이상 상황이 바뀔 때마다(배회 → 장시간 체류 …) 촬영을
+하나씩 더 내므로, 여기서 DECIDE_S 동안 모아 가장 확률 높은 상황 하나로 낸다.
+
+사람 키: 그 사람에게 이어 붙은 등장 번호(uid) 중 가장 작은 것. 판정 창(window_s) 밖으로 처음 uid 가 밀려나거나
+다른 트랙과 합쳐져 가장 작은 uid 가 바뀌어도, 앞 판정과 uid 가 겹치면 앞의 키를 그대로 쓴다.
 """
 from __future__ import annotations
 
@@ -22,6 +26,7 @@ import situation_core as C
 log = logging.getLogger("judge")
 
 FINAL_DELAY_S = 3.0      # 사라지고 이만큼 지나야 최종 판정을 낸다 (잠깐 놓친 것과 구분)
+DECIDE_S = 60.0          # 첫 촬영 후보부터 이만큼 모아서 확률이 가장 높은 상황 하나로 촬영 이벤트(알림)를 낸다
 GONE_S = 0.5             # situation_core 와 같은 기준: 마지막 행이 지금보다 이만큼 앞이면 사라짐
 TRACK_STEP_S = 0.2       # 이벤트에 넣는 궤적 간격
 
@@ -75,22 +80,26 @@ def summarize(tr, now_t: float, region) -> dict:
 
 class LiveJudge:
     def __init__(self, receiver, models, settings: Callable[[], dict],
-                 on_camera: Callable[[dict, dict], None], on_final: Callable[[dict], None],
-                 interval_s: float = 0.5, final_delay_s: float = FINAL_DELAY_S):
+                 on_capture: Callable[[dict, dict], None], on_camera: Callable[[dict, dict], None],
+                 on_final: Callable[[dict], None],
+                 interval_s: float = 0.5, final_delay_s: float = FINAL_DELAY_S, decide_s: float = DECIDE_S):
         self.rx = receiver
         self.models = models
         self.region = C.model_region(models)
         self.settings = settings
+        self.on_capture = on_capture
         self.on_camera = on_camera
         self.on_final = on_final
         self.interval_s = interval_s
         self.final_delay_s = final_delay_s
+        self.decide_s = decide_s
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._done_ver = -1
         self._cache: dict[int, dict] = {}        # 사람 키 → 마지막 정보
-        self._fired: dict[tuple, float] = {}     # (사람 키, 상황) → 촬영 시각
+        self._pending: dict[int, dict] = {}      # 사람 키 → 모으는 중인 촬영 후보 {"since", "cands", "info"}
+        self._alerted: dict[int, float] = {}     # 사람 키 → 촬영 이벤트를 낸 시각 (사람마다 한 번)
         self._finalized: dict[int, float] = {}   # 사람 키 → 최종 판정을 낸 t1
         self.people: list[dict] = []             # 지금 범위 안에 있는 사람들 (사라지지 않은)
         self.analyze_s = 0.0
@@ -120,7 +129,8 @@ class LiveJudge:
         rows, ver = self.rx.snapshot()
         now_t = self.rx.now()
         if ver == self._done_ver:
-            # 새 프레임이 없어도 시간은 흐르므로, 사라진 사람의 최종 판정 대기는 계속 확인
+            # 새 프레임이 없어도 시간은 흐르므로, 촬영 후보 모으기와 사라진 사람의 최종 판정 대기는 계속 확인
+            self._flush_pending(now_t)
             self._finalize_waiting(now_t)
             return
         self._done_ver = ver
@@ -138,33 +148,95 @@ class LiveJudge:
         if self.analyze_s > 1.0:
             log.warning("판정에 %.2f초 걸림 (window_s 를 줄이는 것을 고려)", self.analyze_s)
 
+        uid_key = {u: k for k, inf in self._cache.items() for u in inf["uids"]}
         seen: set[int] = set()
         active: list[dict] = []
         for tr in result:
             if getattr(tr, "out_of_range", False):
                 continue
             info = summarize(tr, now_t, self.region)
+            # 앞 판정과 uid 가 겹치면 앞의 키를 쓴다 (처음 uid 가 창 밖으로 밀려나도 같은 사람)
+            prev = sorted({uid_key[u] for u in info["uids"] if u in uid_key} - seen)
+            if prev:
+                info["key"] = prev[0]
+                for k in prev[1:]:                # 앞에서 두 사람이던 트랙이 하나로 합쳐짐
+                    self._merge(k, prev[0])
+            elif info["key"] in seen or info["key"] in self._cache:
+                # 앞 키를 다른 트랙이 이미 가져감 (한 사람이 둘로 갈라짐): 겹치지 않는 새 키
+                info["key"] = next((u for u in sorted(info["uids"]) if u not in seen and u not in self._cache),
+                                   max(seen | set(self._cache)) + 1)
             key = info["key"]
             seen.add(key)
             self._cache[key] = info
-            for cam in info["cameras"]:
-                ck = (key, cam["situation"])
-                if ck not in self._fired:
-                    self._fired[ck] = cam["t"]
-                    self.on_camera(info, cam)
+            self._collect(info)
             if not info["ended"]:
                 active.append(info)
         # 판정 창(window_s) 밖으로 밀려나 결과에서 빠진 사람: 마지막 정보로 최종 판정
         for key in [k for k in self._cache if k not in seen]:
             info = self._cache.pop(key)
+            self._decide(key, now_t, force=True)
             if self._finalized.get(key) != info["t1"]:
                 info["ended"] = True
                 self._finalized[key] = info["t1"]
                 self.on_final(info)
+        self._flush_pending(now_t)
         self._finalize_waiting(now_t)
         with self._lock:
             self.people = active
         self._prune(now_t)
+
+    # ---- 촬영 이벤트: 사람마다 하나
+    def _merge(self, old: int, into: int) -> None:
+        """old 키의 사람이 into 에 합쳐짐: 최종 판정 없이 지우고 알림 기록·후보를 넘긴다."""
+        self._cache.pop(old, None)
+        p = self._pending.pop(old, None)
+        if old in self._alerted:               # 이미 알린 사람: 합쳐진 쪽도 다시 알리지 않음
+            self._alerted.setdefault(into, self._alerted.pop(old))
+            self._pending.pop(into, None)
+            return
+        if p is not None and into not in self._alerted:
+            q = self._pending.setdefault(into, p)
+            if q is not p:
+                q["since"] = min(q["since"], p["since"])
+                for s, v in p["cands"].items():
+                    q["cands"][s] = max(q["cands"].get(s, 0.0), v)
+
+    def _collect(self, info: dict) -> None:
+        """촬영 후보를 모은다. 첫 후보 때 사진만 바로 찍어 둔다 (나중엔 사람이 없을 수 있음)."""
+        key = info["key"]
+        if key in self._alerted or not info["cameras"]:
+            return
+        p = self._pending.get(key)
+        if p is None:
+            first = min(info["cameras"], key=lambda c: c["t"])
+            p = self._pending[key] = {"since": float(first["t"]), "cands": {}}
+            self.on_capture(info, first)
+        p["info"] = info
+        cands = p["cands"]
+        for c in info["cameras"]:
+            cands[c["situation"]] = max(cands.get(c["situation"], 0.0), float(c["prob"]))
+        # 촬영 뒤에도 확률이 더 올랐으면 그 값 (이어진 동안의 최고 확률)
+        for b in info["final"]["behaviors"]:
+            if b["situation"] in cands:
+                cands[b["situation"]] = max(cands[b["situation"]], float(b["prob"]))
+
+    def _decide(self, key: int, now_t: float, force: bool = False) -> None:
+        p = self._pending.get(key)
+        if p is None:
+            return
+        info = p["info"]
+        gone = info["ended"] and now_t - info["t1"] >= self.final_delay_s
+        if not (force or gone or now_t - p["since"] >= self.decide_s):
+            return
+        del self._pending[key]
+        self._alerted[key] = now_t
+        situation, prob = max(p["cands"].items(), key=lambda kv: kv[1])
+        self.on_camera(info, {"t": now_t, "situation": situation, "prob": prob,
+                              "collected_s": round(now_t - p["since"], 1), "cands": dict(p["cands"])})
+
+    def _flush_pending(self, now_t: float) -> None:
+        for key in list(self._pending):
+            self._decide(key, now_t)
 
     def _finalize_waiting(self, now_t: float) -> None:
         for key, info in list(self._cache.items()):
@@ -172,13 +244,14 @@ class LiveJudge:
                 continue
             if self._finalized.get(key) == info["t1"]:
                 continue                       # 이미 냈고 그 뒤로 바뀐 게 없음
+            self._decide(key, now_t, force=True)   # 촬영 이벤트가 최종 판정보다 먼저
             self._finalized[key] = info["t1"]
             self.on_final(info)
 
     def _prune(self, now_t: float) -> None:
         horizon = now_t - 2 * self.rx.window_s
-        for k in [k for k, t in self._fired.items() if t < horizon]:
-            del self._fired[k]
+        for k in [k for k, t in self._alerted.items() if t < horizon and k not in self._cache]:
+            del self._alerted[k]
         for k in [k for k, t in self._finalized.items() if t < horizon]:
             del self._finalized[k]
 

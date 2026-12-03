@@ -42,7 +42,7 @@ DEFAULTS: dict[str, Any] = {
     "model": "models/situation_trees_real.pkl",   # behavior_dir 기준. 지금 코드(모델 버전)와 맞아야 함
     "device_keep_days": 30,
     "radar": {"host": "", "port": 29172, "window_s": 180.0},
-    "judge": {"interval_s": 0.5, "final_delay_s": 3.0},
+    "judge": {"interval_s": 0.5, "final_delay_s": 3.0, "decide_s": 60.0},
     "camera": {"backend": "auto", "width": 1920, "height": 1080, "helper_python": "/usr/bin/python3"},
     "mdns": {"enabled": True},
     "cloud": {"url": "", "device_key": "", "device_id": "rad2pi", "timeout_s": 30.0,
@@ -179,24 +179,44 @@ def summary(ev: dict) -> dict:
 
 # ------------------------------------------------------------------ 판정 → 이벤트
 
-def on_camera(info: dict, shot: dict) -> None:
-    pool.submit(_camera_event, info, shot)
+# 촬영 이벤트는 사람마다 하나 (judge.py). 첫 후보 때 사진만 찍어 두고, DECIDE_S 동안 모은 뒤
+# 확률이 가장 높은 상황 하나로 이벤트를 낸다. 일(Future)은 pool 에 넣은 순서대로 시작하므로
+# 뒤에 넣은 일이 앞의 일을 기다려도 멈추지 않는다.
+_shots: dict[str, Any] = {}          # 사람 키 → 먼저 찍어 둔 사진 (event_id, 경로) Future
+_camera_jobs: dict[str, Any] = {}    # 사람 키 → 촬영 이벤트 Future (최종 판정이 사진을 찾기 전에 끝나야 함)
 
 
-def _camera_event(info: dict, shot: dict) -> None:
-    key = f"{BOOT}:{info['key']}"
+def _capture(t_rx: float) -> tuple[int, Path | None]:
     event_id = store.reserve_id()
-    t = wall(shot["t"])
-    photo = None
-    if store.settings.get("camera_on", True) and cam.backend != "none":
-        p = store.photo_path(event_id, t)
-        if cam.capture(p):
-            photo = p
-    ev = {"kind": "camera", "person": info["name"], "t": t.isoformat(timespec="milliseconds"),
+    if not store.settings.get("camera_on", True) or cam.backend == "none":
+        return event_id, None
+    p = store.photo_path(event_id, wall(t_rx))
+    return event_id, (p if cam.capture(p) else None)
+
+
+def on_capture(info: dict, shot: dict) -> None:
+    _shots[f"{BOOT}:{info['key']}"] = pool.submit(_capture, shot["t"])
+
+
+def on_camera(info: dict, shot: dict) -> None:
+    key = f"{BOOT}:{info['key']}"
+    _camera_jobs[key] = pool.submit(_camera_event, key, info, shot)
+
+
+def _camera_event(key: str, info: dict, shot: dict) -> None:
+    job = _shots.pop(key, None)
+    try:
+        event_id, photo = job.result() if job else _capture(shot["t"])
+    except Exception:  # noqa: BLE001 - 사진이 실패해도 알림은 낸다
+        log.exception("촬영 실패")
+        event_id, photo = store.reserve_id(), None
+    ev = {"kind": "camera", "person": info["name"], "t": iso(shot["t"]),
           "started_at": iso(info["t0"]), "ended_at": None, "situation": shot["situation"],
           "prob": round(float(shot["prob"]), 2), "abnormal": shot["situation"] in ABNORMAL, "label": None}
     saved = store.put_camera(event_id, key, ev, photo)
-    log.info("촬영 이벤트 %d: %s %s (%s)", event_id, info["name"], shot["situation"], "사진" if photo else "사진 없음")
+    cands = ", ".join(f"{s} {p:.0%}" for s, p in sorted(shot.get("cands", {}).items(), key=lambda kv: -kv[1]))
+    log.info("촬영 이벤트 %d: %s %s (%s, %.0f초 모음: %s)", event_id, info["name"], shot["situation"],
+             "사진" if photo else "사진 없음", shot.get("collected_s", 0.0), cands)
     emit({"type": "event", "event": summary(saved)})
     cloud.enqueue(event_id)
 
@@ -210,6 +230,12 @@ def _final_event(info: dict) -> None:
     if f["situation"] in ("", C.UNDECIDED):
         return
     key = f"{BOOT}:{info['key']}"
+    job = _camera_jobs.pop(key, None)
+    if job is not None:
+        try:
+            job.result()                      # 같은 사람의 촬영 사진을 최종 판정에 붙이려면 먼저 저장돼 있어야 함
+        except Exception:  # noqa: BLE001
+            pass
     ev = {"kind": "final", "person": info["name"], "t": iso(info["t1"]),
           "started_at": iso(info["t0"]), "ended_at": iso(info["t1"]),
           "situation": f["situation"], "prob": f["prob"], "abnormal": f["situation"] in ABNORMAL,
@@ -225,8 +251,9 @@ def _final_event(info: dict) -> None:
     cloud.enqueue(saved["id"])
 
 
-judge = LiveJudge(rx, MODELS, lambda: store.settings, on_camera, on_final,
-                  float(CFG["judge"]["interval_s"]), float(CFG["judge"]["final_delay_s"]))
+judge = LiveJudge(rx, MODELS, lambda: store.settings, on_capture, on_camera, on_final,
+                  float(CFG["judge"]["interval_s"]), float(CFG["judge"]["final_delay_s"]),
+                  float(CFG["judge"]["decide_s"]))
 
 
 # ------------------------------------------------------------------ 실시간 프레임
