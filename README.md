@@ -18,6 +18,7 @@ RETINA-4SN ──TCP 29172──▶ radar.py ──행(rows)──▶ judge.py �
 | `fake_radar.py` | 가짜 레이더 (개발용). `--replay`로 실제 녹화(트랙 CSV)를 레이더 패킷으로 재생 |
 | `judge_file.py` | 녹화 파일을 바로 판정 (레이더 없이 알고리즘·속도 확인) |
 | `deploy.ps1`, `install.sh`, `doorradar.service` | Windows → 파이 배포, 설치, 자동 시작 |
+| `tests/` | `judge.py`의 사람 키·알림·최종 판정 규칙 테스트. 판정 코드(numpy·모델) 없이 돈다: `python -m unittest discover -s tests` |
 
 판정 코드는 복사하지 않고 `tools/behavior`의 `situation_core.py`를 그대로 쓴다. 배포할 때만 `behavior/`로 같이 올라간다.
 

@@ -12,6 +12,12 @@
 
 사람 키: 그 사람에게 이어 붙은 등장 번호(uid) 중 가장 작은 것. 판정 창(window_s) 밖으로 처음 uid 가 밀려나거나
 다른 트랙과 합쳐져 가장 작은 uid 가 바뀌어도, 앞 판정과 uid 가 겹치면 앞의 키를 그대로 쓴다.
+
+판정 창이 밀리며 이미 떠난 사람의 트랙 앞부분이 깎이면 잇기 결과가 바뀌어 한 사람이 조각으로 갈라질 수 있다
+(2026-12-03 21:27, 떠난 지 2분 넘은 사람에게 알림이 다시 나감). 그래서
+  - 처음 보는 사람 키인데 이미 오래전에 끝난 트랙은 '조각'으로 보고 촬영·최종 판정을 내지 않는다.
+  - 알림은 사람 키가 아니라 uid 로도 기억한다. 알린 사람의 uid 가 들어 있는 트랙은 다시 알리지 않는다
+    (그 uid 의 행이 판정 창에서 다 빠질 때까지).
 """
 from __future__ import annotations
 
@@ -29,6 +35,7 @@ FINAL_DELAY_S = 3.0      # 사라지고 이만큼 지나야 최종 판정을 낸
 DECIDE_S = 60.0          # 첫 촬영 후보부터 이만큼 모아서 확률이 가장 높은 상황 하나로 촬영 이벤트(알림)를 낸다
 GONE_S = 0.5             # situation_core 와 같은 기준: 마지막 행이 지금보다 이만큼 앞이면 사라짐
 TRACK_STEP_S = 0.2       # 이벤트에 넣는 궤적 간격
+FRAGMENT_AFTER_S = 10.0  # 처음 보는 사람 키인데 사라진 지 final_delay_s + 이만큼 지났으면 조각 (판정이 이보다 오래 멈추면 놓침)
 
 SOURCE = {"진행 중": "progress", "끝날 때": "end"}
 
@@ -101,6 +108,8 @@ class LiveJudge:
         self._pending: dict[int, dict] = {}      # 사람 키 → 모으는 중인 촬영 후보 {"since", "cands", "info"}
         self._alerted: dict[int, float] = {}     # 사람 키 → 촬영 이벤트를 낸 시각 (사람마다 한 번)
         self._finalized: dict[int, float] = {}   # 사람 키 → 최종 판정을 낸 t1
+        self._fragments: dict[int, float] = {}   # 사람 키 → 조각으로 본 때의 t1 (촬영·최종 판정 안 함)
+        self._alerted_uids: dict[int, float] = {}  # 알린 사람의 uid → 마지막으로 보인 시각
         self.people: list[dict] = []             # 지금 범위 안에 있는 사람들 (사라지지 않은)
         self.analyze_s = 0.0
         self.error: str | None = None
@@ -155,27 +164,42 @@ class LiveJudge:
             if getattr(tr, "out_of_range", False):
                 continue
             info = summarize(tr, now_t, self.region)
-            # 앞 판정과 uid 가 겹치면 앞의 키를 쓴다 (처음 uid 가 창 밖으로 밀려나도 같은 사람)
-            prev = sorted({uid_key[u] for u in info["uids"] if u in uid_key} - seen)
+            # 앞 판정과 uid 가 겹치면 앞의 키를 쓴다 (처음 uid 가 창 밖으로 밀려나도 같은 사람). 조각 키보다 사람 키 먼저
+            prev = sorted({uid_key[u] for u in info["uids"] if u in uid_key} - seen,
+                          key=lambda k: (k in self._fragments, k))
             if prev:
                 info["key"] = prev[0]
                 for k in prev[1:]:                # 앞에서 두 사람이던 트랙이 하나로 합쳐짐
                     self._merge(k, prev[0])
-            elif info["key"] in seen or info["key"] in self._cache:
-                # 앞 키를 다른 트랙이 이미 가져감 (한 사람이 둘로 갈라짐): 겹치지 않는 새 키
-                info["key"] = next((u for u in sorted(info["uids"]) if u not in seen and u not in self._cache),
-                                   max(seen | set(self._cache)) + 1)
+            else:
+                if info["key"] in seen or info["key"] in self._cache:
+                    # 앞 키를 다른 트랙이 이미 가져감 (한 사람이 둘로 갈라짐): 겹치지 않는 새 키
+                    info["key"] = next((u for u in sorted(info["uids"]) if u not in seen and u not in self._cache),
+                                       max(seen | set(self._cache)) + 1)
+                if info["ended"] and now_t - info["t1"] > self.final_delay_s + FRAGMENT_AFTER_S:
+                    # 처음 보는데 이미 오래전에 끝남: 판정 창이 깎여 갈라진, 이미 처리한 사람의 조각
+                    self._fragments[info["key"]] = info["t1"]
+                    if info["cameras"]:
+                        log.warning("%.0f초 전에 끝난 트랙 조각 %s: 촬영·최종 판정 안 함 (판정이 그만큼 멈췄다면 놓친 사람)",
+                                    now_t - info["t1"], info["name"])
             key = info["key"]
+            if key in self._fragments and info["t1"] > self._fragments[key]:
+                del self._fragments[key]          # 새 행이 이어 붙음: 다시 온 사람
             seen.add(key)
             self._cache[key] = info
+            if key in self._alerted:
+                self._remember_alerted(info)
             self._collect(info)
             if not info["ended"]:
                 active.append(info)
         # 판정 창(window_s) 밖으로 밀려나 결과에서 빠진 사람: 마지막 정보로 최종 판정
         for key in [k for k in self._cache if k not in seen]:
             info = self._cache.pop(key)
+            self._alerted.pop(key, None)          # 다시 나타나도 uid 로 기억함 (_alerted_uids)
+            if self._fragments.pop(key, None) is not None:
+                continue
             self._decide(key, now_t, force=True)
-            if self._finalized.get(key) != info["t1"]:
+            if self._finalized.get(key, -math.inf) < info["t1"]:
                 info["ended"] = True
                 self._finalized[key] = info["t1"]
                 self.on_final(info)
@@ -189,6 +213,7 @@ class LiveJudge:
     def _merge(self, old: int, into: int) -> None:
         """old 키의 사람이 into 에 합쳐짐: 최종 판정 없이 지우고 알림 기록·후보를 넘긴다."""
         self._cache.pop(old, None)
+        self._fragments.pop(old, None)
         p = self._pending.pop(old, None)
         if old in self._alerted:               # 이미 알린 사람: 합쳐진 쪽도 다시 알리지 않음
             self._alerted.setdefault(into, self._alerted.pop(old))
@@ -204,7 +229,13 @@ class LiveJudge:
     def _collect(self, info: dict) -> None:
         """촬영 후보를 모은다. 첫 후보 때 사진만 바로 찍어 둔다 (나중엔 사람이 없을 수 있음)."""
         key = info["key"]
-        if key in self._alerted or not info["cameras"]:
+        if key in self._alerted or key in self._fragments or not info["cameras"]:
+            return
+        if any(u in self._alerted_uids for u in info["uids"]):
+            # 이미 알린 사람에게서 갈라져 나온 트랙 (오래 서 있어 앞부분이 깎임 등): 다시 알리지 않는다
+            self._pending.pop(key, None)
+            self._alerted[key] = info["t1"]
+            self._remember_alerted(info)
             return
         p = self._pending.get(key)
         if p is None:
@@ -231,8 +262,14 @@ class LiveJudge:
         del self._pending[key]
         self._alerted[key] = now_t
         situation, prob = max(p["cands"].items(), key=lambda kv: kv[1])
+        self._remember_alerted(info)
         self.on_camera(info, {"t": now_t, "situation": situation, "prob": prob,
                               "collected_s": round(now_t - p["since"], 1), "cands": dict(p["cands"])})
+
+    def _remember_alerted(self, info: dict) -> None:
+        """알린 사람의 uid 들을 마지막으로 보인 시각과 함께 기억 (갈라진 조각도 같은 사람으로 알아봄)"""
+        for u in info["uids"]:
+            self._alerted_uids[u] = max(self._alerted_uids.get(u, -math.inf), float(info["t1"]))
 
     def _flush_pending(self, now_t: float) -> None:
         for key in list(self._pending):
@@ -240,10 +277,10 @@ class LiveJudge:
 
     def _finalize_waiting(self, now_t: float) -> None:
         for key, info in list(self._cache.items()):
-            if not info["ended"] or now_t - info["t1"] < self.final_delay_s:
+            if not info["ended"] or now_t - info["t1"] < self.final_delay_s or key in self._fragments:
                 continue
-            if self._finalized.get(key) == info["t1"]:
-                continue                       # 이미 냈고 그 뒤로 바뀐 게 없음
+            if self._finalized.get(key, -math.inf) >= info["t1"]:
+                continue                       # 이미 냈고 그 뒤로 새 행이 없음 (창에 깎여 짧아진 것도 다시 안 냄)
             self._decide(key, now_t, force=True)   # 촬영 이벤트가 최종 판정보다 먼저
             self._finalized[key] = info["t1"]
             self.on_final(info)
@@ -254,6 +291,10 @@ class LiveJudge:
             del self._alerted[k]
         for k in [k for k, t in self._finalized.items() if t < horizon]:
             del self._finalized[k]
+        # 그 uid 의 행이 판정 창에서 다 빠지면 더는 나타날 수 없음
+        gone = now_t - self.rx.window_s - 1.0
+        for u in [u for u, t in self._alerted_uids.items() if t < gone]:
+            del self._alerted_uids[u]
 
     def snapshot(self) -> list[dict]:
         with self._lock:
