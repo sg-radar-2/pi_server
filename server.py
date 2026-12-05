@@ -43,7 +43,10 @@ DEFAULTS: dict[str, Any] = {
     "device_keep_days": 30,
     "radar": {"host": "", "port": 29172, "window_s": 180.0},
     "judge": {"interval_s": 0.5, "final_delay_s": 3.0, "decide_s": 60.0},
-    "camera": {"backend": "auto", "width": 1920, "height": 1080, "helper_python": "/usr/bin/python3"},
+    "camera": {"backend": "auto", "width": 1920, "height": 1080, "helper_python": "/usr/bin/python3",
+               # 이상 후보 순간 전후 영상 (helper·fake 만). 사진은 그대로 찍는다
+               "video": True, "video_width": 1280, "video_height": 720, "video_fps": 15,
+               "video_bitrate": 2_000_000, "video_pre_s": 5.0, "video_post_s": 7.0},
     "mdns": {"enabled": True},
     "cloud": {"url": "", "device_key": "", "device_id": "rad2pi", "timeout_s": 30.0,
               "live_enabled": True, "live_fps": 5.0, "live_status_interval_s": 5.0},
@@ -147,10 +150,16 @@ model_path, MODELS = load_model()
 REGION = C.model_region(MODELS)
 store = Store(DATA, TZ)
 rx = RadarReceiver(CFG["radar"]["host"], int(CFG["radar"]["port"]), float(CFG["radar"]["window_s"]))
-cam = Camera(CFG["camera"]["backend"], int(CFG["camera"]["width"]), int(CFG["camera"]["height"]),
-             CFG["camera"]["helper_python"])
-cloud = CloudClient(CFG["cloud"], DATA, store.get, store.photo_file, thumb_path)
+_cc = CFG["camera"]
+cam = Camera(_cc["backend"], int(_cc["width"]), int(_cc["height"]), _cc["helper_python"],
+             video={"enabled": bool(_cc["video"]), "width": int(_cc["video_width"]),
+                    "height": int(_cc["video_height"]), "fps": int(_cc["video_fps"]),
+                    "bitrate": int(_cc["video_bitrate"]), "pre_s": float(_cc["video_pre_s"]),
+                    "post_s": float(_cc["video_post_s"])})
+cloud = CloudClient(CFG["cloud"], DATA, store.get, store.photo_file, thumb_path,
+                    extras=store.cloud_extras, model=model_path.name)
 pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="work")
+clip_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="clip")   # 영상은 뒤 몇 초를 기다리므로 따로
 PAIR_CODE = str(CFG["pair_code"] or f"{random.randint(0, 999999):06d}")
 STARTED = time.monotonic()
 CLIENTS: set[WebSocket] = set()
@@ -186,16 +195,38 @@ _shots: dict[str, Any] = {}          # 사람 키 → 먼저 찍어 둔 사진 (
 _camera_jobs: dict[str, Any] = {}    # 사람 키 → 촬영 이벤트 Future (최종 판정이 사진을 찾기 전에 끝나야 함)
 
 
-def _capture(t_rx: float) -> tuple[int, Path | None]:
+def _capture(key: str, t_rx: float) -> tuple[int, Path | None]:
     event_id = store.reserve_id()
     if not store.settings.get("camera_on", True) or cam.backend == "none":
         return event_id, None
+    if cam.video_ok:                       # 영상을 먼저 시작 (앞부분은 이미 메모리에 있음)
+        clip_pool.submit(_clip, event_id, key, t_rx)
     p = store.photo_path(event_id, wall(t_rx))
     return event_id, (p if cam.capture(p) else None)
 
 
+def _clip(event_id: int, key: str, t_rx: float) -> None:
+    """뒤 post_s 초까지 찍어 MP4 를 만들고, 그 camera 이벤트와 같은 사람의 final 에 붙인다."""
+    try:
+        res = cam.record_clip(store.video_path(event_id, wall(t_rx)))
+    except Exception:  # noqa: BLE001
+        log.exception("영상 실패")
+        return
+    if res is None:
+        return
+    path, meta = res
+    for i in store.set_video(event_id, key, path, meta):
+        ev = store.get(i)
+        if ev is not None:
+            emit({"type": "event", "event": summary(ev)})
+        cloud.enqueue(i)
+    log.info("영상 %s (%.1f초, 이상 후보 %.1f초) → 이벤트 %d", path.name, meta["duration_s"], meta["trigger_s"],
+             event_id)
+
+
 def on_capture(info: dict, shot: dict) -> None:
-    _shots[f"{BOOT}:{info['key']}"] = pool.submit(_capture, shot["t"])
+    key = f"{BOOT}:{info['key']}"
+    _shots[key] = pool.submit(_capture, key, shot["t"])
 
 
 def on_camera(info: dict, shot: dict) -> None:
@@ -206,7 +237,7 @@ def on_camera(info: dict, shot: dict) -> None:
 def _camera_event(key: str, info: dict, shot: dict) -> None:
     job = _shots.pop(key, None)
     try:
-        event_id, photo = job.result() if job else _capture(shot["t"])
+        event_id, photo = job.result() if job else _capture(key, shot["t"])
     except Exception:  # noqa: BLE001 - 사진이 실패해도 알림은 낸다
         log.exception("촬영 실패")
         event_id, photo = store.reserve_id(), None
@@ -375,6 +406,7 @@ async def lifespan(_: FastAPI):
         judge.stop()
         rx.stop()
         cloud.stop()
+        clip_pool.shutdown(wait=False, cancel_futures=True)
         cam.close()
         if mdns:
             zc, info = mdns

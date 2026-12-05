@@ -7,7 +7,7 @@ DIR="$PWD"
 
 echo "== 시스템 패키지"
 need=()
-for p in python3-venv python3-picamera2 python3-pil; do
+for p in python3-venv python3-picamera2 python3-pil ffmpeg; do   # ffmpeg: 영상 H.264 → MP4
   dpkg -s "$p" >/dev/null 2>&1 || need+=("$p")
 done
 if [ ${#need[@]} -gt 0 ]; then

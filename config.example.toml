@@ -25,6 +25,14 @@ backend = "auto"     # auto | helper(picamera2) | rpicam(rpicam-still) | fake | 
 width = 1920
 height = 1080
 helper_python = "/usr/bin/python3"   # picamera2 가 깔린 시스템 파이썬
+# 이상 후보 순간 전후 영상 (backend helper·fake 만. rpicam 은 사진만). 사진·썸네일은 그대로 찍는다
+video = true
+video_width = 1280
+video_height = 720
+video_fps = 15            # 고정 (밤에도 재생 속도가 맞게). 높이면 밤에 더 어두워짐
+video_bitrate = 2000000   # 2 Mbps → 12초에 약 3MB
+video_pre_s = 5.0         # 이상 후보 앞 (실제로는 키프레임 때문에 5~6초)
+video_post_s = 7.0        # 이상 후보 뒤
 
 [mdns]
 enabled = true
