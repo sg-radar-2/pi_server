@@ -259,12 +259,15 @@ def thumb_path(path: Path) -> Path:
 
 
 def mux_mp4(raw: Path, mp4: Path, fps: int) -> bool:
-    """raw H.264 → MP4 (다시 인코딩하지 않음, moov 를 앞에 둬서 다 받기 전에 재생 시작)"""
+    """raw H.264 → MP4 (다시 인코딩하지 않음, moov 를 앞에 둬서 다 받기 전에 재생 시작)
+
+    -framerate 만 주면 ffmpeg 7 이 30fps 로 시각을 매겨 2배속 영상이 된다(15fps 192장 → 6.4초).
+    -fflags +genpts -r <fps> 로 fps 에 맞춰 시각을 새로 매긴다(→ 12.8초). 2026-12-07 파이에서 확인."""
     ff = shutil.which("ffmpeg")
     if not ff:
         log.warning("ffmpeg 가 없어서 영상을 MP4 로 못 바꿈 (sudo apt install ffmpeg)")
         return False
-    r = subprocess.run([ff, "-y", "-loglevel", "error", "-framerate", str(fps), "-i", str(raw),
+    r = subprocess.run([ff, "-y", "-loglevel", "error", "-fflags", "+genpts", "-r", str(fps), "-i", str(raw),
                         "-c", "copy", "-movflags", "+faststart", str(mp4)], capture_output=True, timeout=60)
     if r.returncode != 0:
         log.warning("ffmpeg: %s", r.stderr.decode(errors="replace")[-300:])
