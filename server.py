@@ -393,7 +393,8 @@ async def lifespan(_: FastAPI):
     judge.start()
     cloud.start()
     # Independent task: Cloud WebSocket delays must not block Radar/Judge or local WebSocket.
-    cloud_live = CloudLiveClient(CFG["cloud"], build_frame, device_status_snapshot)
+    # status 에 모델 정보도 실어 보낸다 (클라우드 /api/info 용. 지금 클라우드는 모르는 키를 버림)
+    cloud_live = CloudLiveClient(CFG["cloud"], build_frame, lambda: {**device_status_snapshot(), **model_info()})
     tasks = [asyncio.create_task(broadcaster()), asyncio.create_task(housekeeping()),
              asyncio.create_task(cloud_live.run(), name="cloud-live")]
     mdns = await LOOP.run_in_executor(None, start_mdns)
@@ -451,8 +452,13 @@ def get_event(event_id: int) -> dict:
 
 @app.get("/api/info")
 def info() -> dict:
-    return {"name": CFG["device_name"], "host": f"{socket.gethostname()}.local", "version": VERSION,
-            "model": model_path.stem, "model_version": f"v{C.MODEL_VERSION}", "region": region_dict()}
+    return {"name": CFG["device_name"], "host": f"{socket.gethostname()}.local", **model_info(),
+            "region": region_dict()}
+
+
+def model_info() -> dict:
+    """서버·모델 버전. /api/info 와 클라우드 status 메시지에 같이 쓴다 (docs/CLOUD_API_MODEL_INFO.md)"""
+    return {"version": VERSION, "model": model_path.stem, "model_version": f"v{C.MODEL_VERSION}"}
 
 
 @app.post("/api/pair")
