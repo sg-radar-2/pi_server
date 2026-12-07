@@ -12,13 +12,15 @@ RETINA-4SN ──TCP 29172──▶ radar.py ──행(rows)──▶ judge.py �
 | --- | --- |
 | `radar.py` | 레이더 TCP 수신, 패킷 해석(`radar-studio/src/device/retina.cpp` 그대로), 끊기면 다시 연결, 주소를 모르면 같은 대역에서 찾기 |
 | `judge.py` | `situation_viewer.pyw` 실시간 모드를 화면 없이: `tracks_from_rows` → `analyze` → 사람별 진행 중 판정, 촬영, 최종 판정 |
-| `camera.py`, `camera_helper.py` | 촬영. picamera2 는 시스템 파이썬 도우미 프로세스에서 (numpy 버전 충돌 피하기), 안 되면 `rpicam-still` |
+| `camera.py`, `camera_helper.py` | 촬영. picamera2 는 시스템 파이썬 도우미 프로세스에서 (numpy 버전 충돌 피하기), 안 되면 `rpicam-still`. 도우미는 영상도: 카메라를 계속 켜 두고 이상 후보 순간 앞 5초 + 뒤 7초를 MP4로 (ffmpeg) |
+| `cloud.py` | 클라우드로 이벤트·사진·영상·학습용 행 올리기 (밀린 것은 `cloud_outbox.db`) |
+| `tools/dataset_from_export.py` | 클라우드 학습 내보내기 zip → `labels.csv` + `_tracks_raw.csv` (`train_situation.py` 입력) |
 | `store.py` | 이벤트·토큰·받아 간 사진 (SQLite), 설정, 30일 지난 것 정리 |
 | `server.py` | 앱 API (`door_radar_app/docs/SPEC.md`), WebSocket 초당 5프레임, mDNS `_doorradar._tcp` |
 | `fake_radar.py` | 가짜 레이더 (개발용). `--replay`로 실제 녹화(트랙 CSV)를 레이더 패킷으로 재생 |
 | `judge_file.py` | 녹화 파일을 바로 판정 (레이더 없이 알고리즘·속도 확인) |
 | `deploy.ps1`, `install.sh`, `doorradar.service` | Windows → 파이 배포, 설치, 자동 시작 |
-| `tests/` | `judge.py`의 사람 키·알림·최종 판정 규칙 테스트. 판정 코드(numpy·모델) 없이 돈다: `python -m unittest discover -s tests` |
+| `tests/` | `judge.py`의 사람 키·알림·최종 판정 규칙, 영상·행 올리기, zip 변환 테스트. 판정 코드(numpy·모델) 없이 돈다: `python -m unittest discover -s tests` |
 
 판정 코드는 복사하지 않고 `tools/behavior`의 `situation_core.py`를 그대로 쓴다. 배포할 때만 `behavior/`로 같이 올라간다.
 
@@ -116,6 +118,10 @@ curl -s localhost:8080/api/info         # 서버 살아 있는지
   - 보내는 곳: `POST /api/device/events`(JSON), `POST /api/device/events/{edge_event_id}/photo`(JPEG, 썸네일은 `?thumb=1`). 헤더 `X-Device-Key`. 자세한 형식은 [docs/CLOUD_API.md](docs/CLOUD_API.md).
   - 판정·촬영을 막지 않는다. 못 보낸 것은 `data_dir/cloud_outbox.db`에 남아 있다가 다시 보낸다(5초 → 최대 10분 간격).
   - 기기 키(`device_key`)는 환경변수 `DOORRADAR_DEVICE_KEY`로 줘도 된다.
+  - 영상(`…/video`)과 학습용 레이더 행(`…/rows`), 이벤트의 `person_key`·`model`도 올린다 → [docs/CLOUD_API_VIDEO_TRAINING.md](docs/CLOUD_API_VIDEO_TRAINING.md).
+    클라우드에 아직 그 경로가 없으면(404 `Not Found`) 이벤트는 그대로 올리고 영상·행만 6시간마다 다시 해 본다.
+- `[camera] video*`: 이상 후보 전후 영상(기본 1280×720, 15fps, 앞 5초 + 뒤 7초, 약 3MB). `backend`가 `helper`일 때만(`rpicam`은 사진만). `ffmpeg`가 필요하다(`install.sh`가 설치).
+  - 파이에서 혼자 시험: 서버를 멈추고(`sudo systemctl stop doorradar`) `.venv/bin/python camera.py test.jpg` → `test.jpg`, `test.mp4`. 로그 `카메라: helper + 영상`이 나와야 한다.
 
 ## 모델 파일
 
@@ -139,8 +145,9 @@ curl -s localhost:8080/api/info         # 서버 살아 있는지
   - 같은 레이더 ID라도 5초 넘게 안 보였다 나오면 새 번호를 준다.
   - 레이더가 ID를 재사용해도 다른 사람이 섞이지 않게 하려는 것이다.
 - **판정 전 사람도 보냄:** 아직 판정에 안 들어간 새 사람(잡힌 지 1초 안 됨)도 `판단 중`으로 보낸다. 앱 점이 바로 나타나게 하려는 것이다.
-- **학습용 행 저장:** 최종 판정마다 그 사람의 행을 `~/doorradar-data/rows/<날짜>/<id>.json.gz`에 둔다.
-  - 앱에서 정답을 표시한 이벤트를 학습 데이터로 내보내는 도구는 다음에 만든다.
+- **학습용 행 저장:** 최종 판정마다 그 사람의 행을 `~/doorradar-data/rows/<날짜>/<id>.json.gz`에 두고 클라우드로 올린다.
+  - 정답은 클라우드에만 있으므로, 학습 데이터는 클라우드 내보내기 zip을 `tools/dataset_from_export.py`로 바꿔서 만든다 (`door_radar_app/docs/TRAINING_PIPELINE.md`).
+- **영상:** `~/doorradar-data/videos/<날짜>/<camera 이벤트 id>.mp4`. 같은 사람의 camera·final 이벤트가 같이 쓴다. 이벤트 JSON에 `video`, `video_duration_s`가 더해졌다.
 
 ## 문제 생길 때
 
